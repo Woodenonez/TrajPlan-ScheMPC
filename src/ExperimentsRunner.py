@@ -31,7 +31,7 @@ RESULT_FIELDS = [
     "error",
 ]
 
-# python src/roadmap_to_testcase.py movingai --map den312d --scenario random-1 --n-agents 7 --cell-size 2 --seed 7 --clearance 0.7 --out test_9
+# python src/roadmap_to_testcase.py movingai --map maze-32-32-2 --scenario random-1 --n-agents 7 --cell-size 2 --seed 7 --clearance 0.7 --out test_9
 
 
 def _merged_schedule_df(instance_name):
@@ -260,6 +260,42 @@ def _missing_baseline_instances(schedulers, maps, scenarios, n_agents, seeds, me
         # a row from a different sweep (e.g. a conflict_time_margin run when sweeping
         # agent_radius) leaves value_column blank and doesn't count as this sweep's baseline
         rows = rows[rows[value_column] == ("" if value is None else str(value))]
+    seen = {
+        (row["scheduler"], row["map"], row["scenario"], int(row["n_agents"]), int(row["seed"]))
+        for _, row in rows.iterrows()
+    }
+    return [combo for combo in all_combos if combo not in seen]
+
+
+def _missing_grid_instances(schedulers, maps, scenarios, n_agents, seeds, method,
+                            agent_radius, conflict_time_margin):
+    """(scheduler, map, scenario, n_agent, seed) combos -- drawn from the given lists -- with no
+    row yet in experiments_results.csv at exactly this (agent_radius, conflict_time_margin) pair
+    under this method label. Used by the both-knobs sweep, which runs the full instance x radius
+    x margin grid and simply skips the cells a previous invocation already filled.
+
+    Matching is numeric, and a blank cell means "the backend's own default": a blank
+    agent_radius is 0.35 (DEFAULT_AGENT_RADIUS) and a blank conflict_time_margin is 0.0. That is
+    what lets rows from the earlier single-knob sweeps count -- an agent_radius sweep leaves the
+    margin blank, a conflict_time_margin sweep leaves the radius blank, and both ran the default
+    for the knob they held fixed. Returns every combo in the cross product if
+    experiments_results.csv doesn't exist yet."""
+    all_combos = [
+        (scheduler, map_name, str(scenario), n_agent, seed)
+        for scheduler in schedulers
+        for map_name in maps
+        for scenario in scenarios
+        for n_agent in n_agents
+        for seed in seeds
+    ]
+    if not os.path.exists(results_csv_path):
+        return all_combos
+
+    df = pd.read_csv(results_csv_path, dtype=str, keep_default_na=False)
+    df = df[df["method"] == method]
+    radius = pd.to_numeric(df["agent_radius"].replace("", "0.35"), errors="coerce")
+    margin = pd.to_numeric(df["conflict_time_margin"].replace("", "0.0"), errors="coerce")
+    rows = df[((radius - agent_radius).abs() < 1e-9) & ((margin - conflict_time_margin).abs() < 1e-9)]
     seen = {
         (row["scheduler"], row["map"], row["scenario"], int(row["n_agents"]), int(row["seed"]))
         for _, row in rows.iterrows()
@@ -571,10 +607,8 @@ if __name__ == "__main__":
     schedulers = ['aoccbs'] # ComSat, occbs, aoccbs, or pp_sipp
 
     maps = [
-            # 'den312d',
-            # 'maze-32-32-2',
+            'maze-32-32-2',
             'empty-16-16'
-            # 'room-32-32-4',
             ]
 
     scenarios = ['1']
@@ -608,14 +642,20 @@ if __name__ == "__main__":
     # method ignores the knob and runs once, so it isn't listed here.
     connectedness_by_method = {"grid": [4,8]} # 4,8
 
-    # Which knob this run sweeps -- "agent_radius" or "conflict_time_margin". The other one is
-    # held at its default (None) for every instance in the sweep.
-    sweep_param = "agent_radius"
+    # Which knob this run sweeps -- "agent_radius", "conflict_time_margin", or "both". With one
+    # knob swept the other is held at its default (None) for every instance, and only instances
+    # that failed at the previous value are retried at the next. "both" instead runs the full
+    # agent_radii x ctms grid for every instance (no failure-driven retry), skipping any
+    # (radius, margin) cell already present in experiments_results.csv.
+    sweep_param = "both"
 
-    agent_radii = [0.35 * m for m in [1,1.25,1.5,1.75,2,2.25,2.5]]
-    ctms = [0,10,15,20,25,30]
+    agent_radii = [0.35,0.525,0.7]
+    ctms = [0,2,5,10]
 
-    if sweep_param == "agent_radius":
+    if sweep_param == "both":
+        sweep_values = None
+        fail_reasons = None
+    elif sweep_param == "agent_radius":
         sweep_values = agent_radii
         # only retry, at the next radius, the instances that failed specifically on
         # late_threshold or collision at the previous radius -- a run that already
@@ -629,11 +669,33 @@ if __name__ == "__main__":
         # robot counts as failed (see _failed_instances' fail_reasons=None branch).
         fail_reasons = None
     else:
-        raise ValueError(f"sweep_param must be 'agent_radius' or 'conflict_time_margin', got {sweep_param!r}")
+        raise ValueError("sweep_param must be 'agent_radius', 'conflict_time_margin' or 'both', "
+                         f"got {sweep_param!r}")
 
     for method in methods:
         for connectedness in connectedness_by_method.get(method, [None]):
             method_label = _method_label(method, connectedness)
+
+            if sweep_param == "both":
+                # One flat job list across the whole grid, dispatched once, so the worker pool
+                # never idles at a cell boundary waiting for that cell's slowest instance.
+                grid_jobs = [
+                    {
+                        "scheduler": scheduler, "map": map_name, "scenario": scenario,
+                        "n_agent": n_agent, "seed": seed, "method": method,
+                        "connectedness": connectedness, "method_label": method_label,
+                        "agent_radius": radius, "conflict_time_margin": ctm,
+                        "save_instance_files": save_instance_files,
+                    }
+                    for radius in agent_radii
+                    for ctm in ctms
+                    for scheduler, map_name, scenario, n_agent, seed in _missing_grid_instances(
+                        schedulers, maps, scenarios, n_agents, seeds, method_label, radius, ctm)
+                ]
+                print(f"[ExperimentsRunner] {method_label}: {len(grid_jobs)} run(s) to do across "
+                      f"{len(agent_radii)} radii x {len(ctms)} margins", flush=True)
+                _dispatch_jobs(grid_jobs, n_workers=n_workers, cpu_ids=cpu_ids)
+                continue
 
             # Give any combo that has never been run at all under this method_label (e.g. a map
             # just added to `maps`) its missing baseline run at sweep_values[0], before assuming
